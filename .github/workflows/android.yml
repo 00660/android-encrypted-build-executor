@@ -1,0 +1,101 @@
+name: Encrypted Android Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_COMMIT: ${{ secrets.SOURCE_COMMIT }}
+      SOURCE_COMMIT_SHORT: ${{ secrets.SOURCE_COMMIT_SHORT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPOSITORY }}
+          ref: ${{ secrets.SOURCE_COMMIT }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          path: private-source
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SMOKE_OTA_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+      - name: Build privately
+        working-directory: private-source/android
+        env:
+          SMOKE_OTA_KEYSTORE: ${{ runner.temp }}/release.jks
+          SMOKE_OTA_STORE_PASSWORD: ${{ secrets.SMOKE_OTA_STORE_PASSWORD }}
+          SMOKE_OTA_KEY_PASSWORD: ${{ secrets.SMOKE_OTA_KEY_PASSWORD }}
+        run: |
+          set +e
+          gradle --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleRelease > "$RUNNER_TEMP/build.log" 2>&1
+          result=$?
+          if [ "$result" -eq 0 ]; then
+            signer=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+            "$signer" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk > "$RUNNER_TEMP/signature.txt" 2>&1
+            result=$?
+          fi
+          printf '%s' "$result" > "$RUNNER_TEMP/build.exitcode"
+          exit "$result"
+      - name: Encrypt build outputs
+        if: always()
+        env:
+          OUTPUT_KEY_B64: ${{ secrets.OUTPUT_KEY_B64 }}
+        run: |
+          python -m pip install --quiet cryptography
+          python - <<'PY'
+          import base64, hashlib, io, json, os, secrets, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          source = Path('private-source')
+          temporary = Path(os.environ['RUNNER_TEMP'])
+          output = Path('encrypted-output')
+          output.mkdir(exist_ok=True)
+          apk = source / 'android/app/build/outputs/apk/release/app-release.apk'
+          record = {'source_commit': os.environ['SOURCE_COMMIT'],
+                    'executor_commit': os.environ['GITHUB_SHA'],
+                    'run_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+                    'build_exitcode': int((temporary / 'build.exitcode').read_text()) if (temporary / 'build.exitcode').exists() else 255}
+          buffer = io.BytesIO()
+          with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+              for name in ('build.log', 'build.exitcode', 'signature.txt'):
+                  path = temporary / name
+                  if path.is_file():
+                      archive.write(path, name)
+              if apk.is_file():
+                  digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+                  record.update(apk_sha256=digest, apk_bytes=apk.stat().st_size)
+                  archive.write(apk, 'app-release.apk')
+                  archive.writestr('SHA256SUMS.txt', digest + '  app-release.apk\n')
+              reports = source / 'android/app/build/reports'
+              if reports.exists():
+                  for path in reports.rglob('*'):
+                      if path.is_file():
+                          archive.write(path, 'reports/' + path.relative_to(reports).as_posix())
+              archive.writestr('build-meta.json', json.dumps(record, indent=2) + '\n')
+          key = base64.b64decode(os.environ['OUTPUT_KEY_B64'], validate=True)
+          nonce = secrets.token_bytes(12)
+          encrypted = nonce + AESGCM(key).encrypt(nonce, buffer.getvalue(), b'android-encrypted-build-v1')
+          (output / 'payload.enc').write_bytes(encrypted)
+          (output / 'SHA256SUMS.txt').write_text(hashlib.sha256(encrypted).hexdigest() + '  payload.enc\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encrypted-container
+          path: encrypted-output/
+          retention-days: 14
